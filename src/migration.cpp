@@ -252,11 +252,15 @@ MigrationResult Decomposition::migrate_particles(
         unsigned char* receive_base=nullptr;
         std::size_t symmetric_stride=0;  // slot capacity in records
         if (symmetric) {
-            symmetric_stride=impl_->backend->maximum_size(particle_count);
+            const std::size_t required=impl_->backend->maximum_size(particle_count);
             // Reallocate when a slot must hold more records or the record size
             // changed (custom fields added or removed). Field schemas match on
             // every rank, so the collective allocation happens everywhere.
-            if (symmetric_stride>impl_->nvshmem_migration_slot_capacity ||
+            // A new slot gets 1/8 headroom: the largest owned count moves by a
+            // few particles every call, and freeing and reallocating the
+            // symmetric buffer each time fragments the NVSHMEM heap until
+            // nvshmem_malloc fails (10M particles, 1 GB buffer per PE).
+            if (required>impl_->nvshmem_migration_slot_capacity ||
                 (impl_->nvshmem_migration_slot_capacity &&
                  record_bytes!=impl_->nvshmem_migration_record_bytes)) {
                 if (state.reuse_event_recorded && !initial_growth)
@@ -265,18 +269,24 @@ MigrationResult Decomposition::migrate_particles(
                     impl_->backend->free_symmetric(impl_->nvshmem_migration_receive);
                 if (impl_->nvshmem_migration_signals)
                     impl_->backend->free_symmetric(impl_->nvshmem_migration_signals);
+                const std::size_t grown=
+                    required>impl_->nvshmem_migration_slot_capacity
+                        ? std::max<std::size_t>(1024,required+required/8)
+                        : impl_->nvshmem_migration_slot_capacity;
                 impl_->nvshmem_migration_receive=
                     impl_->backend->allocate_symmetric_zeroed(
-                        rank_count*symmetric_stride,record_bytes);
+                        rank_count*grown,record_bytes);
                 impl_->nvshmem_migration_record_bytes=record_bytes;
                 impl_->nvshmem_migration_signals=static_cast<std::uint64_t*>(
                     impl_->backend->allocate_symmetric_zeroed(
                         rank_count,sizeof(std::uint64_t)));
-                impl_->nvshmem_migration_slot_capacity=symmetric_stride;
+                impl_->nvshmem_migration_slot_capacity=grown;
 #if ENABLE_PERF_COUNTERS
                 if (impl_->perf_enabled) ++impl_->perf_stats.buffer_reallocations;
 #endif
             }
+            // Every rank allocated together, so the slot layout is the same everywhere.
+            symmetric_stride=impl_->nvshmem_migration_slot_capacity;
             receive_base=static_cast<unsigned char*>(impl_->nvshmem_migration_receive);
             ++impl_->nvshmem_migration_epoch;
         } else {

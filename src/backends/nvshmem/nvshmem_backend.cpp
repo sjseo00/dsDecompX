@@ -1,12 +1,14 @@
 #include "backends/nvshmem.hpp"
 
 #include "internal/backend.hpp"
+#include "cuda/peer_copy.hpp"
 
 #include <cuda_runtime_api.h>
 #include <nvshmem.h>
 #include <nvshmemx.h>
 
 #include <array>
+#include <cstdlib>
 #include <algorithm>
 #include <limits>
 #include <memory>
@@ -82,6 +84,7 @@ private:
     void cleanup_resources() noexcept {
         for (void* allocation : symmetric_allocations_) nvshmem_free(allocation);
         symmetric_allocations_.clear();
+        symmetric_bytes_.clear();
         if (completion_) cudaEventDestroy(completion_);
         completion_=nullptr;
         if (cart_ != MPI_COMM_NULL) MPI_Comm_free(&cart_);
@@ -185,8 +188,9 @@ public:
         // Symmetric allocation is collective and therefore belongs to plan
         // creation/capacity growth, never the normal timestep hot path.
         void* result = nvshmem_malloc(bytes ? bytes : 1);
-        if (!result) throw std::bad_alloc();
+        if (!result) allocation_failed(bytes);
         symmetric_allocations_.push_back(result);
+        symmetric_bytes_.push_back(bytes);
         return result;
     }
 
@@ -194,8 +198,9 @@ public:
                                      std::size_t element_size) override {
         void* result = nvshmem_calloc(count ? count : 1,
                                       element_size ? element_size : 1);
-        if (!result) throw std::bad_alloc();
+        if (!result) allocation_failed(count * element_size);
         symmetric_allocations_.push_back(result);
+        symmetric_bytes_.push_back(count * element_size);
         return result;
     }
 
@@ -207,6 +212,8 @@ public:
             throw std::invalid_argument("dsDecompX NVSHMEM: unknown symmetric allocation");
         }
         nvshmem_free(pointer);
+        symmetric_bytes_.erase(symmetric_bytes_.begin() +
+                               (found - symmetric_allocations_.begin()));
         symmetric_allocations_.erase(found);
     }
 
@@ -221,42 +228,66 @@ public:
         try {
             // Payload writes are one-sided. remote_receive_buffer and both
             // signal addresses must come from symmetric plan allocations.
+            // A peer whose GPU memory is mapped into this GPU (same node:
+            // nvshmem_ptr is not null) is written directly: one copy kernel
+            // carries every such payload and one kernel then sets their
+            // signals, instead of a put per neighbor, a quiet and a signal
+            // per neighbor. Other peers (another node) use put + quiet +
+            // signal. Self copies join the copy kernel.
+            direct_copies_.clear();
+            direct_signals_.clear();
+            direct_waits_.clear();
+            bool any_put = false;
             for (const DeviceTransfer& transfer : *exchange.transfers) {
                 if (transfer.peer_rank < 0 || !transfer.send_bytes) continue;
                 const int pe = peer(transfer.peer_rank);
                 if (pe == bootstrap_rank_) {
-                    cuda_check(cudaMemcpyAsync(
-                                   transfer.remote_receive_buffer,
-                                   transfer.send_buffer,
-                                   transfer.send_bytes, cudaMemcpyDeviceToDevice,
-                                   stream),
-                               context(exchange.operation, "self copy"));
+                    direct_copies_.push_back(cuda::CopySegment{
+                        transfer.send_buffer, transfer.remote_receive_buffer,
+                        transfer.send_bytes});
+                    continue;
+                }
+                if (!transfer.remote_receive_buffer || !transfer.remote_signal) {
+                    fail(exchange.operation, "missing symmetric remote buffer or signal");
+                }
+                void* destination = nvshmem_ptr(transfer.remote_receive_buffer, pe);
+                auto* signal = static_cast<std::uint64_t*>(
+                    nvshmem_ptr(transfer.remote_signal, pe));
+                if (destination && signal) {
+                    direct_copies_.push_back(cuda::CopySegment{
+                        transfer.send_buffer, destination, transfer.send_bytes});
+                    direct_signals_.push_back(cuda::SignalStore{signal, transfer.signal_value});
                 } else {
-                    if (!transfer.remote_receive_buffer || !transfer.remote_signal) {
-                        fail(exchange.operation, "missing symmetric remote buffer or signal");
-                    }
                     nvshmemx_putmem_on_stream(
                         transfer.remote_receive_buffer,
                         transfer.send_buffer,
                         transfer.send_bytes, pe, stream);
+                    any_put = true;
                 }
             }
+            cuda::launch_copy_segments(direct_copies_.data(), direct_copies_.size(), stream);
 
             // quiet provides remote completion for payload puts. The following
             // signal is therefore the visibility/completion notification.
-            nvshmemx_quiet_on_stream(stream);
-            for (const DeviceTransfer& transfer : *exchange.transfers) {
-                if (transfer.peer_rank < 0 || !transfer.send_bytes) continue;
-                const int pe = peer(transfer.peer_rank);
-                if (pe == bootstrap_rank_) continue;
-                nvshmemx_signal_op_on_stream(
-                    transfer.remote_signal,
-                    transfer.signal_value,
-                    NVSHMEM_SIGNAL_SET, pe, stream);
+            if (any_put) {
+                nvshmemx_quiet_on_stream(stream);
+                for (const DeviceTransfer& transfer : *exchange.transfers) {
+                    if (transfer.peer_rank < 0 || !transfer.send_bytes) continue;
+                    const int pe = peer(transfer.peer_rank);
+                    if (pe == bootstrap_rank_) continue;
+                    if (nvshmem_ptr(transfer.remote_receive_buffer, pe) &&
+                        nvshmem_ptr(transfer.remote_signal, pe)) continue;
+                    nvshmemx_signal_op_on_stream(
+                        transfer.remote_signal,
+                        transfer.signal_value,
+                        NVSHMEM_SIGNAL_SET, pe, stream);
+                }
             }
+            cuda::launch_store_signals(direct_signals_.data(), direct_signals_.size(), stream);
 
             // Wait only for incoming neighbors, on the communication stream.
             // There is no global barrier and the CPU does not poll each peer.
+            // Signals from mapped peers are polled by one kernel.
             for (const DeviceTransfer& transfer : *exchange.transfers) {
                 if (transfer.peer_rank < 0 || !transfer.receive_bytes) continue;
                 const int pe = peer(transfer.peer_rank);
@@ -264,10 +295,16 @@ public:
                 if (!transfer.local_signal) {
                     fail(exchange.operation, "missing local symmetric signal");
                 }
-                nvshmemx_signal_wait_until_on_stream(
-                    transfer.local_signal, NVSHMEM_CMP_GE,
-                    transfer.signal_value, stream);
+                if (nvshmem_ptr(transfer.local_signal, pe)) {
+                    direct_waits_.push_back(cuda::SignalStore{
+                        transfer.local_signal, transfer.signal_value});
+                } else {
+                    nvshmemx_signal_wait_until_on_stream(
+                        transfer.local_signal, NVSHMEM_CMP_GE,
+                        transfer.signal_value, stream);
+                }
             }
+            cuda::launch_wait_signals(direct_waits_.data(), direct_waits_.size(), stream);
         } catch (...) {
             operation_active_ = false;
             throw;
@@ -371,6 +408,17 @@ private:
     void cuda_check(cudaError_t status, const std::string& action) const {
         if (status != cudaSuccess) throw std::runtime_error(action + ": " + cudaGetErrorString(status));
     }
+    // nvshmem_malloc / nvshmem_calloc returned null: say how much was asked and how much is already held.
+    [[noreturn]] void allocation_failed(std::size_t bytes) const {
+        std::size_t held = 0;
+        for (std::size_t b : symmetric_bytes_) held += b;
+        const char* size = std::getenv("NVSHMEM_SYMMETRIC_SIZE");
+        std::ostringstream out;
+        out << "dsDecompX NVSHMEM rank=" << rank_ << ": symmetric allocation of " << bytes
+            << " bytes failed (" << symmetric_allocations_.size() << " allocations hold " << held
+            << " bytes, NVSHMEM_SYMMETRIC_SIZE=" << (size ? size : "unset") << ")";
+        throw std::runtime_error(out.str());
+    }
     int peer(int cartesian_peer) const {
         if (cartesian_peer < 0 || cartesian_peer >= size_) throw std::out_of_range("invalid peer");
         return cart_to_pe_.empty() ? cartesian_peer : cart_to_pe_[static_cast<std::size_t>(cartesian_peer)];
@@ -400,6 +448,10 @@ private:
     Vec3i coordinates_{0,0,0};
     std::vector<int> cart_to_pe_;
     std::vector<void*> symmetric_allocations_;
+    std::vector<std::size_t> symmetric_bytes_;
+    std::vector<cuda::CopySegment> direct_copies_;
+    std::vector<cuda::SignalStore> direct_signals_;
+    std::vector<cuda::SignalStore> direct_waits_;
     bool owns_nvshmem_=false;
     bool operation_active_=false;
 };

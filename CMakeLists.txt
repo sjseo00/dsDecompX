@@ -122,7 +122,8 @@ if(ENABLE_CUDA)
         src/cuda/unpack.cu
         src/cuda/classify.cu
         src/cuda/migration_layout.cu
-        src/cuda/reverse_fields.cu)
+        src/cuda/reverse_fields.cu
+        src/cuda/peer_copy.cu)
     target_link_libraries(dsdecompx PUBLIC CUDA::cudart)
     target_compile_options(dsdecompx PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--expt-extended-lambda>

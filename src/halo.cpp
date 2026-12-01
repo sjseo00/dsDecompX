@@ -27,6 +27,17 @@ constexpr int kDeviceDataTagBase = 136;
 constexpr int kFieldDataTagBase = 162;
 
 #if HAS_CUDA
+// NVSHMEM receive slots: two sets of 26 slots used by alternate exchanges
+// (epoch parity), `slot_bytes` apart. A sender can write the next exchange of
+// one kind only after this rank signalled its own, which comes after it
+// consumed the previous one, so a set is never overwritten while being read.
+// Every rank counts the same exchanges, so all ranks agree on the parity.
+unsigned char* slot_address(void* base, std::uint64_t epoch, std::size_t slot,
+                            std::size_t slot_bytes) {
+    return static_cast<unsigned char*>(base) +
+           ((epoch & 1u) * 26 + slot) * slot_bytes;
+}
+
 int opposite_direction_slot(const Neighbor& neighbor) {
     const int dx=-neighbor.direction[0], dy=-neighbor.direction[1], dz=-neighbor.direction[2];
     const int raw=(dx+1)*9+(dy+1)*3+(dz+1);
@@ -410,11 +421,10 @@ HaloExchangeHandle Decomposition::begin_halo_exchange(
             // Positions-only refresh: a reused plan already fixed every ghost's
             // velocity, mass, charge, type and id, so only x, y, z (3 doubles)
             // travel. Every input here is identical on all ranks, so they agree
-            // on the record size. NVSHMEM keeps full records (its symmetric
-            // receive slots are sized by the record).
+            // on the record size. NVSHMEM slots stay sized by the full record,
+            // so the triples fit into them without a reallocation.
             const bool compact = positions_only && reuse_plan &&
-                                 impl_->device_halo_layout.fields.empty() &&
-                                 impl_->backend->kind() != BackendKind::Nvshmem;
+                                 impl_->device_halo_layout.fields.empty();
             impl_->device_halo_positions_only = compact;
             const std::size_t record_bytes =
                 compact ? 3 * sizeof(double) : impl_->device_halo_layout.stride;
@@ -566,12 +576,14 @@ HaloExchangeHandle Decomposition::begin_halo_exchange(
                     ? current_capacity
                     : impl_->backend->maximum_size(local_max);
                 // Reallocate when a slot must hold more records, or when the
-                // record size changed (custom fields added or removed). The
+                // full record size changed (custom fields added or removed). The
                 // schema is validated to be identical on every rank, so all
-                // ranks take this collective path together.
+                // ranks take this collective path together. A positions-only
+                // refresh uses the same slots (its records are smaller).
+                const std::size_t full_bytes = impl_->device_halo_layout.stride;
                 if (required > current_capacity ||
                     (current_capacity &&
-                     record_bytes != impl_->nvshmem_halo_record_bytes)) {
+                     full_bytes != impl_->nvshmem_halo_record_bytes)) {
                     const std::size_t grown = required > current_capacity
                         ? std::max<std::size_t>(1024, required + required/2)
                         : current_capacity;
@@ -580,10 +592,13 @@ HaloExchangeHandle Decomposition::begin_halo_exchange(
                         impl_->backend->free_symmetric(impl_->nvshmem_halo_receive);
                     if (impl_->nvshmem_halo_signals)
                         impl_->backend->free_symmetric(impl_->nvshmem_halo_signals);
+                    // Two sets of 26 slots, used alternately (see slot_address):
+                    // a neighbor may already send the next exchange while this
+                    // rank still unpacks the current one.
                     impl_->nvshmem_halo_receive =
                         impl_->backend->allocate_symmetric_zeroed(
-                            26*grown, record_bytes);
-                    impl_->nvshmem_halo_record_bytes = record_bytes;
+                            2*26*grown, full_bytes);
+                    impl_->nvshmem_halo_record_bytes = full_bytes;
                     impl_->nvshmem_halo_signals =
                         static_cast<std::uint64_t*>(
                             impl_->backend->allocate_symmetric_zeroed(
@@ -630,10 +645,12 @@ HaloExchangeHandle Decomposition::begin_halo_exchange(
                         static_cast<std::size_t>(neighbor.direction_slot);
                     const std::size_t remote_slot =
                         static_cast<std::size_t>(opposite_direction_slot(neighbor));
-                    transfer.receive_buffer =
-                        receive_base + local_slot*symmetric_stride*record_bytes;
-                    transfer.remote_receive_buffer =
-                        receive_base + remote_slot*symmetric_stride*record_bytes;
+                    const std::size_t slot_bytes =
+                        symmetric_stride*impl_->nvshmem_halo_record_bytes;
+                    transfer.receive_buffer = slot_address(
+                        receive_base, impl_->nvshmem_halo_epoch, local_slot, slot_bytes);
+                    transfer.remote_receive_buffer = slot_address(
+                        receive_base, impl_->nvshmem_halo_epoch, remote_slot, slot_bytes);
                     transfer.local_signal = impl_->nvshmem_halo_signals + local_slot;
                     transfer.remote_signal = impl_->nvshmem_halo_signals + remote_slot;
                     transfer.signal_value = impl_->nvshmem_halo_epoch;
@@ -824,7 +841,7 @@ void Decomposition::end_halo_exchange(HaloExchangeHandle& handle,
             capacity = impl_->cuda_execution->device_send.capacity() +
                        impl_->cuda_execution->device_receive.capacity();
             if (impl_->backend->kind()==BackendKind::Nvshmem) {
-                capacity += 26*impl_->nvshmem_halo_slot_capacity*
+                capacity += 2*26*impl_->nvshmem_halo_slot_capacity*
                             impl_->nvshmem_halo_record_bytes+
                             26*sizeof(std::uint64_t);
             }
@@ -998,7 +1015,7 @@ void Decomposition::reverse_device_records(
             if (symmetric_buffers->signals)
                 impl_->backend->free_symmetric(symmetric_buffers->signals);
             symmetric_buffers->receive=impl_->backend->allocate_symmetric_zeroed(
-                26*symmetric_stride,record_bytes);
+                2*26*symmetric_stride,record_bytes);
             symmetric_buffers->signals=static_cast<std::uint64_t*>(
                 impl_->backend->allocate_symmetric_zeroed(26,sizeof(std::uint64_t)));
             symmetric_buffers->slot_capacity=symmetric_stride;
@@ -1010,9 +1027,10 @@ void Decomposition::reverse_device_records(
         ++symmetric_buffers->epoch;
         auto* symmetric_base=static_cast<unsigned char*>(symmetric_buffers->receive);
         for (std::size_t n=0;n<neighbors.size();++n)
-            receive_pointers[n]=symmetric_base+
-                static_cast<std::size_t>(neighbors[n].direction_slot)*
-                symmetric_stride*record_bytes;
+            receive_pointers[n]=slot_address(
+                symmetric_base,symmetric_buffers->epoch,
+                static_cast<std::size_t>(neighbors[n].direction_slot),
+                symmetric_stride*record_bytes);
     } else {
         state.reverse_receive.resize(std::max<std::size_t>(1,receive_total)*record_bytes);
         auto* receive_base=static_cast<unsigned char*>(state.reverse_receive.data());
@@ -1046,8 +1064,9 @@ void Decomposition::reverse_device_records(
             const std::size_t remote_slot=
                 static_cast<std::size_t>(opposite_direction_slot(neighbors[n]));
             auto* symmetric_base=static_cast<unsigned char*>(symmetric_buffers->receive);
-            transfer.remote_receive_buffer=symmetric_base+
-                remote_slot*symmetric_stride*record_bytes;
+            transfer.remote_receive_buffer=slot_address(
+                symmetric_base,symmetric_buffers->epoch,remote_slot,
+                symmetric_stride*record_bytes);
             transfer.local_signal=symmetric_buffers->signals+local_slot;
             transfer.remote_signal=symmetric_buffers->signals+remote_slot;
             transfer.signal_value=symmetric_buffers->epoch;
@@ -1130,7 +1149,7 @@ void Decomposition::forward_device_fields(
             if (symmetric_buffers->signals)
                 impl_->backend->free_symmetric(symmetric_buffers->signals);
             symmetric_buffers->receive=impl_->backend->allocate_symmetric_zeroed(
-                26*symmetric_stride,record_bytes);
+                2*26*symmetric_stride,record_bytes);
             symmetric_buffers->signals=static_cast<std::uint64_t*>(
                 impl_->backend->allocate_symmetric_zeroed(26,sizeof(std::uint64_t)));
             symmetric_buffers->slot_capacity=symmetric_stride;
@@ -1142,9 +1161,10 @@ void Decomposition::forward_device_fields(
         ++symmetric_buffers->epoch;
         auto* symmetric_base=static_cast<unsigned char*>(symmetric_buffers->receive);
         for (std::size_t n=0;n<neighbors.size();++n)
-            receive_pointers[n]=symmetric_base+
-                static_cast<std::size_t>(neighbors[n].direction_slot)*
-                symmetric_stride*record_bytes;
+            receive_pointers[n]=slot_address(
+                symmetric_base,symmetric_buffers->epoch,
+                static_cast<std::size_t>(neighbors[n].direction_slot),
+                symmetric_stride*record_bytes);
     } else {
         state.field_receive.resize(std::max<std::size_t>(1,receive_total)*record_bytes);
         auto* receive_base=static_cast<unsigned char*>(state.field_receive.data());
@@ -1177,8 +1197,9 @@ void Decomposition::forward_device_fields(
             const std::size_t local_slot=static_cast<std::size_t>(neighbors[n].direction_slot);
             const std::size_t remote_slot=static_cast<std::size_t>(opposite_direction_slot(neighbors[n]));
             auto* symmetric_base=static_cast<unsigned char*>(symmetric_buffers->receive);
-            transfer.remote_receive_buffer=symmetric_base+
-                remote_slot*symmetric_stride*record_bytes;
+            transfer.remote_receive_buffer=slot_address(
+                symmetric_base,symmetric_buffers->epoch,remote_slot,
+                symmetric_stride*record_bytes);
             transfer.local_signal=symmetric_buffers->signals+local_slot;
             transfer.remote_signal=symmetric_buffers->signals+remote_slot;
             transfer.signal_value=symmetric_buffers->epoch;

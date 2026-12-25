@@ -25,7 +25,8 @@ DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept
     : data_(std::exchange(other.data_, nullptr)),
       logical_bytes_(std::exchange(other.logical_bytes_, 0)),
       capacity_bytes_(std::exchange(other.capacity_bytes_, 0)),
-      reallocations_(std::exchange(other.reallocations_, 0)) {}
+      reallocations_(std::exchange(other.reallocations_, 0)),
+      reuse_(other.reuse_) {}
 
 DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
     if (this == &other) return *this;
@@ -34,19 +35,24 @@ DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
     logical_bytes_ = std::exchange(other.logical_bytes_, 0);
     capacity_bytes_ = std::exchange(other.capacity_bytes_, 0);
     reallocations_ = std::exchange(other.reallocations_, 0);
+    reuse_ = other.reuse_;
     return *this;
 }
 
 void DeviceBuffer::reserve(std::size_t required_bytes) {
-    if (required_bytes <= capacity_bytes_) return;
-    const std::size_t next_capacity = grown_capacity(capacity_bytes_, required_bytes);
+    if (reuse_ ? required_bytes <= capacity_bytes_ : required_bytes == 0) return;
+    const std::size_t next_capacity =
+        reuse_ ? grown_capacity(capacity_bytes_, required_bytes) : required_bytes;
     void* replacement = nullptr;
     detail::check(cudaMalloc(&replacement, next_capacity), "cudaMalloc buffer growth");
-    if (data_ && logical_bytes_) {
-        detail::check(cudaMemcpy(replacement, data_, logical_bytes_,
+    // Without reuse the new buffer can be smaller than the old contents.
+    const std::size_t kept = std::min(logical_bytes_, next_capacity);
+    if (data_ && kept) {
+        detail::check(cudaMemcpy(replacement, data_, kept,
                                  cudaMemcpyDeviceToDevice),
                       "preserve device buffer during growth");
     }
+    logical_bytes_ = kept;
     if (data_) detail::check(cudaFree(data_), "cudaFree replaced buffer");
     data_ = replacement;
     capacity_bytes_ = next_capacity;

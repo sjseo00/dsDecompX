@@ -2,6 +2,46 @@
 
 ## 1.0.0
 
+- NVSHMEM backend: one kernel (`src/backends/nvshmem/remote_puts.cu`, NVSHMEM device API) serves all peers on another
+  node: each thread starts the non-blocking put of one peer, one `nvshmem_quiet` completes them, and each thread then
+  sets its peer's signal. The waits for incoming signals, remote or mapped, are one polling kernel on this GPU's memory.
+  Before, every put, signal and wait was a separate stream operation that went through the CPU proxy one after another
+  (three per remote peer, up to 26 peers).
+- NVSHMEM backend: puts to another node land on 4 KiB boundaries. Symmetric buffers come from `nvshmem_align(4096)` and
+  receive slots hold a multiple of 512 records. On Hangang (libfabric/CXI) a put to a destination that was not 64-byte
+  aligned ran at 2.7 instead of 36 GB/s (8 MiB); the source alignment does not matter.
+- `examples/communication_test`: settings `walk`, `work`, `balance`, `balance_every`, `threshold`, `relaxation`,
+  `print_every`, `snapshot_stride` for the load-balancing test (particles gather toward one corner, boundaries moved by
+  particle count or measured compute time every N steps); with these, the grid policy is `Balanced` for fixed and dynamic
+  runs alike.
+- `examples/load_balancing`: `snapshot_stride=N` writes every N-th particle with its owner rank at the first and the
+  last step; CUTS lines give the subdomain boundaries; STEP lines also give fewest/most particles and fastest/slowest
+  compute time of a rank.
+- The halo width is now checked against the narrowest subdomain along every axis divided among two or more ranks. The
+  `Decomp` constructor, `set_halo_width()`, a boundary move (`rebalance()`, `GridPolicy::Dynamic`) and
+  `update_domain()`/`rescale_domain()` throw `std::invalid_argument` when the halo is wider; before, the ghosts beyond
+  the adjacent subdomains were silently missing.
+- Added the verification programs `examples/sanity_check/{mpi,cuda}/verification` (references computed without
+  dsDecompX; see `examples/sanity_check/README.md`).
+- `backend_smoke.cu` (sanity check) used the private `ParticleInfo::add_field_view()` and did not compile; it
+  uses `add_field()` now.
+- The Cabana versions of the MD, DEM, and SPH applications link `Cabana::Core` (the target exported by Cabana).
+- Added `Config::advanced.reuse_buffers` (default `true`). With `false` every request for a GPU communication buffer
+  allocates new device memory; it only serves to measure what the buffer reuse saves.
+- `examples/load_balancing` selects the GPU before `MPI_Init` (a GPU-aware Cray MPICH switched off the GPU-to-GPU IPC
+  transfers inside a node). New settings `cluster_cost` and `dynamic=2` (rebalance on the measured compute time).
+- MD application: settings `positions_only`, `halo_plan`, `reuse_buffers` (dsDecompX) and `layout` (Cabana) for
+  the ablation runs; the result line reports `pairs_per_owned` and `gpu_memory_mb`.
+- MD, DEM and SPH applications: setting `sort=1` in all three backends puts the owned particles in cell order after each
+  migration; its time is reported separately as `sort_ms`, so `migrate_ms` holds only the migration.
+- NVSHMEM backend: the puts to peers on another node are non-blocking (`nvshmemx_putmem_nbi_on_stream`), so they are in
+  flight together before the one `quiet` and the signals. The blocking puts went one at a time through the CPU proxy
+  (about 16 us each on Hangang/Slingshot). A put with signal (`putmem_signal_nbi`) gave wrong ghosts there.
+- MD application (dsDecompX, GPU): setting `overlap=1` computes the forces of the owned particles without ghost neighbors
+  while the halo is refreshed on a second stream, and the other forces after it.
+- `examples/load_balancing`: `pattern=1` starts the particles uniformly distributed and moves them all toward one side
+  (`drift`); the result line reports the rank grid.
+
 - Added `Decomp::rescale_domain()` (and `Decomposition::rescale_domain()`): the box change of `update_domain()` without
   dropping the halo plan. Between plan rebuilds the ghosts of a periodic face are then placed with the image shift of the
   current box; after `update_domain()` + a reused plan they kept the shift of the box of the last plan build, which put

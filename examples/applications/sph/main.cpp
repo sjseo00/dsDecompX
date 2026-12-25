@@ -131,6 +131,7 @@ int main(int argc, char** argv)
             section(SEC_INTEGRATE, [&] { backend.kick_drift(); });
             if (rebuild) {
                 section(SEC_MIGRATE, [&] { backend.migrate(); });
+                section(SEC_SORT, [&] { backend.sort(); });
                 section(SEC_HALO_BUILD, [&] { backend.halo_build(); });
             } else {
                 section(SEC_HALO_REFRESH, [&] { need_neighbors = backend.halo_refresh(); });

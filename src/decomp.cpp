@@ -111,7 +111,7 @@ void Decomposition::rescale_domain(const GlobalDomain& domain) {
         throw std::invalid_argument(
             "dsDecompX: changing periodicity after topology creation requires reconstructing Decomp");
     }
-    auto& cuts = detail::TopologyAccess::axis_cuts(impl_->topology);
+    auto cuts = impl_->topology.axis_cuts();
     const GlobalDomain previous = impl_->config.domain;
     for (int axis = 0; axis < 3; ++axis) {
         const double old_extent = previous.upper[axis] - previous.lower[axis];
@@ -121,6 +121,8 @@ void Decomposition::rescale_domain(const GlobalDomain& domain) {
             cut = domain.lower[axis] + fraction * new_extent;
         }
     }
+    impl_->check_halo_width(cuts, impl_->config.halo.width);   // a shrinking box can make a subdomain too narrow
+    detail::TopologyAccess::axis_cuts(impl_->topology) = cuts;
     impl_->config.domain = domain;
     // refresh_domain_geometry() marks the halo plan invalid; here the plan stays (same grid, same neighbors in the
     // same order), so its state is put back afterwards.
@@ -157,6 +159,7 @@ void Decomposition::set_axis_cuts(
             throw std::invalid_argument("dsDecompX: dynamic cuts must be strictly increasing and span the domain");
         }
     }
+    impl_->check_halo_width(cuts, impl_->config.halo.width);
     detail::TopologyAccess::axis_cuts(impl_->topology) = cuts;
     impl_->refresh_domain_geometry();
     invalidate_halo_plan();
@@ -170,6 +173,7 @@ void Decomposition::set_halo_width(double width) {
     if (width < 0.0) {
         throw std::invalid_argument("dsDecompX: halo width cannot be negative");
     }
+    impl_->check_halo_width(impl_->topology.axis_cuts(), width);
     if (impl_->config.halo.width != width) {
         impl_->config.halo.width = width;
         invalidate_halo_plan();

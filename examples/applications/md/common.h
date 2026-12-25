@@ -353,7 +353,7 @@ struct SimCase {
 };
 
 // ---- Result. All programs print the same line.
-enum SimSection { SEC_INTEGRATE, SEC_MIGRATE, SEC_HALO_BUILD, SEC_HALO_REFRESH, SEC_NEIGHBOR, SEC_FORCE, SEC_COUNT };
+enum SimSection { SEC_INTEGRATE, SEC_MIGRATE, SEC_SORT, SEC_HALO_BUILD, SEC_HALO_REFRESH, SEC_NEIGHBOR, SEC_FORCE, SEC_COUNT };
 
 struct SimResult {
     const char* library;
@@ -363,6 +363,8 @@ struct SimResult {
     double step_ms;                       // mean over all steps, timed once for the whole loop (no barriers inside)
     double section_ms[SEC_COUNT];         // mean per step of each section (timed with a barrier around it)
     double ghost_per_owned;
+    double pairs_per_owned;               // neighbor-list entries per owned particle after the timed steps (each pair counted twice)
+    double gpu_memory_mb;                 // GPU memory in use after the timed steps, largest rank, including the CUDA context
     double neighbor_builds_per_step;
     double potential0, kinetic0, potential1, kinetic1;   // energy per particle at the start and after the timed steps
 };
@@ -371,13 +373,13 @@ inline void print_result(const SimResult& r)
 {
     double e0 = (r.potential0 + r.kinetic0), e1 = (r.potential1 + r.kinetic1);
     printf("RESULT app=md lib=%s gpu=%d ranks=%d grid=%dx%dx%d particles=%lld particles_per_rank=%.0f rebuild_every=%d warmup=%d steps=%d "
-           "breakdown_steps=%d step_ms=%.4f integrate_ms=%.4f migrate_ms=%.4f halo_build_ms=%.4f halo_refresh_ms=%.4f "
-           "neighbor_ms=%.4f force_ms=%.4f ghost_per_owned=%.4f neighbor_builds_per_step=%.4f "
+           "breakdown_steps=%d step_ms=%.4f integrate_ms=%.4f migrate_ms=%.4f sort_ms=%.4f halo_build_ms=%.4f halo_refresh_ms=%.4f "
+           "neighbor_ms=%.4f force_ms=%.4f ghost_per_owned=%.4f pairs_per_owned=%.4f gpu_memory_mb=%.0f neighbor_builds_per_step=%.4f "
            "pe0=%.8f ke0=%.8f e0=%.8f pe1=%.8f ke1=%.8f e1=%.8f\n",
            r.library, r.gpu, r.ranks, r.dims[0], r.dims[1], r.dims[2], r.particles, (double)r.particles / r.ranks,
-           r.rebuild_every, r.warmup, r.steps, r.breakdown_steps, r.step_ms, r.section_ms[SEC_INTEGRATE], r.section_ms[SEC_MIGRATE],
+           r.rebuild_every, r.warmup, r.steps, r.breakdown_steps, r.step_ms, r.section_ms[SEC_INTEGRATE], r.section_ms[SEC_MIGRATE], r.section_ms[SEC_SORT],
            r.section_ms[SEC_HALO_BUILD], r.section_ms[SEC_HALO_REFRESH], r.section_ms[SEC_NEIGHBOR], r.section_ms[SEC_FORCE],
-           r.ghost_per_owned, r.neighbor_builds_per_step, r.potential0, r.kinetic0, e0, r.potential1, r.kinetic1, e1);
+           r.ghost_per_owned, r.pairs_per_owned, r.gpu_memory_mb, r.neighbor_builds_per_step, r.potential0, r.kinetic0, e0, r.potential1, r.kinetic1, e1);
 }
 
 // Collects the time of each section (the slowest rank, averaged over the steps). Each step adds its local time to local_ms,

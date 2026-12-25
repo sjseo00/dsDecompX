@@ -19,6 +19,11 @@
 #include <mpi.h>
 
 #include <cstring>
+#include <initializer_list>
+#include <type_traits>
+
+#include <thrust/execution_policy.h>
+#include <thrust/sort.h>
 
 #include "common.h"
 
@@ -111,6 +116,29 @@ struct Force {
     }
 };
 
+// Cell of owned particle i (the same cell order as the neighbor list) and its index, for the sort by cell (setting sort=1)
+struct CellKey {
+    CellGrid grid;
+    Pos pos;
+    int *key, *index;
+    SIM_HD void operator()(int i) const
+    {
+        int cx = sim_cell_coordinate(grid, pos(i, 0), 0);
+        int cy = sim_cell_coordinate(grid, pos(i, 1), 1);
+        int cz = sim_cell_coordinate(grid, pos(i, 2), 2);
+        key[i] = (cx * grid.n[1] + cy) * grid.n[2] + cz;
+        index[i] = i;
+    }
+};
+
+template <class T>
+struct GatherField {
+    const T* source;
+    T* target;
+    const int* index;
+    SIM_HD void operator()(int i) const { target[i] = source[index[i]]; }
+};
+
 template <class F>
 __global__ void run_kernel(int n, F f)
 {
@@ -167,6 +195,7 @@ struct Backend {
     {
         setting["gpu"] = 1;                  // 1: GPU, 0: CPU
         setting["backend"] = 1;              // 0 auto, 1 mpi, 2 nccl, 3 nvshmem (GPU only)
+        setting["sort"] = 0;                 // 1: after each migration, sort the owned particles by cell (time counted in sort_ms)
     }
     // Selects the GPU before MPI_Init. A GPU-aware MPI initializes for the GPU that is current at that moment. If every rank had
     // GPU 0 then, the direct GPU-to-GPU transfers inside a node (IPC) would be switched off.
@@ -187,6 +216,8 @@ struct Backend {
     cudaStream_t stream = nullptr;
     Runner run;
     Buffer<int> cells, members, neighbors, num_neighbors, flag;
+    Buffer<int> sort_key, sort_index, sort_int;               // sort=1
+    Buffer<double> sort_double;
     Buffer<double> density;                  // application field: density of the owned particles and the ghosts
 
     static dsdecompx::Config make_config(const SimCase& p)
@@ -217,6 +248,7 @@ struct Backend {
         if (use_gpu) cudaStreamCreate(&stream);
         run = Runner{use_gpu, stream};
         cells.gpu = members.gpu = neighbors.gpu = num_neighbors.gpu = flag.gpu = density.gpu = use_gpu;
+        sort_key.gpu = sort_index.gpu = sort_int.gpu = sort_double.gpu = use_gpu;
         flag.reserve(1);
     }
 
@@ -279,7 +311,44 @@ struct Backend {
                                                particles.fy_data(), particles.fz_data(), problem.params.dt});
     }
 
-    void migrate() { decomp.migrate(particles, stream); }
+    void migrate()
+    {
+        decomp.migrate(particles, stream);
+    }
+
+    void sort() { if (problem.setting->at("sort") == 1) sort_by_cell(); }   // timed in its own section (sort_ms)
+
+    // Puts the owned particles in cell order (setting sort=1), so that all three libraries compute with the same memory order.
+    // The halo is built after the migration, so no plan refers to the old order.
+    void sort_by_cell()
+    {
+        int owned = (int)particles.owned_count();
+        if (owned < 2) return;
+        double lower[3], upper[3];
+        for (int a = 0; a < 3; a++) {
+            lower[a] = local.lower[a];
+            upper[a] = local.upper[a];
+        }
+        CellGrid grid = make_cell_grid(lower, upper, SIM_LIST_CUTOFF);
+        sort_key.reserve(owned);
+        sort_index.reserve(owned);
+        sort_int.reserve(owned);
+        sort_double.reserve(owned);
+        run(owned, CellKey{grid, Pos{particles.x_data(), particles.y_data(), particles.z_data()}, sort_key.data, sort_index.data});
+        if (use_gpu) thrust::stable_sort_by_key(thrust::cuda::par.on(stream), sort_key.data, sort_key.data + owned, sort_index.data);
+        else thrust::stable_sort_by_key(thrust::host, sort_key.data, sort_key.data + owned, sort_index.data);
+        auto permute = [&](auto* field, auto* scratch) {
+            using T = std::remove_pointer_t<decltype(field)>;
+            run(owned, GatherField<T>{field, scratch, sort_index.data});
+            if (use_gpu) CHECK(cudaMemcpyAsync(field, scratch, owned * sizeof(T), cudaMemcpyDeviceToDevice, stream));
+            else std::memcpy(field, scratch, owned * sizeof(T));
+        };
+        for (double* field : {particles.x_data(), particles.y_data(), particles.z_data(), particles.vx_data(), particles.vy_data(),
+                              particles.vz_data(), particles.fx_data(), particles.fy_data(), particles.fz_data(), particles.mass_data(),
+                              particles.charge_data()})
+            permute(field, sort_double.data);
+        for (int* field : {particles.type_data(), particles.global_id_data()}) permute(field, sort_int.data);
+    }
 
     dsdecompx::HaloResult exchange(bool rebuild, bool positions_only)
     {

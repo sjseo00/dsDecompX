@@ -13,7 +13,7 @@ namespace dsdecompx::cuda {
 
 class ExecutionState {
 public:
-    ExecutionState();
+    explicit ExecutionState(bool reuse_buffers = true);
 
     std::uint64_t reallocations() const noexcept;
     std::size_t communication_capacity() const noexcept;

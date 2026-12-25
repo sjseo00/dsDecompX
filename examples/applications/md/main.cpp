@@ -14,6 +14,7 @@
 //   halo_refresh()                                  updates the ghost positions; returns true if the neighbor list must be rebuilt
 //   build_neighbors(), compute_forces()             neighbor list and force (functions of common.h on the library's particle storage)
 //   observe(), ghost_count(), sync(), on_gpu()
+//   neighbor_pairs(), device_memory_used()          neighbor-list entries of the owned particles, GPU memory in use (bytes)
 //
 // Every step: 1. half-step velocity update and position update.
 //             2. Every rebuild_every steps: migrate, halo, and neighbor list are rebuilt. In the other steps only the ghost positions
@@ -127,6 +128,7 @@ int main(int argc, char** argv)
             section(SEC_INTEGRATE, [&] { backend.kick_drift(); });
             if (rebuild) {
                 section(SEC_MIGRATE, [&] { backend.migrate(); });
+                section(SEC_SORT, [&] { backend.sort(); });
                 section(SEC_HALO_BUILD, [&] { backend.halo_build(); });
             } else {
                 section(SEC_HALO_REFRESH, [&] { need_neighbors = backend.halo_refresh(); });
@@ -155,6 +157,11 @@ int main(int argc, char** argv)
         unsigned long long ghosts = backend.ghost_count(), ghosts_total = 0;
         MPI_Reduce(&ghosts, &ghosts_total, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
         result.ghost_per_owned = (double)ghosts_total / total;
+        unsigned long long pairs = backend.neighbor_pairs(), pairs_total = 0;   // list entries of the owned particles (each pair twice)
+        MPI_Reduce(&pairs, &pairs_total, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+        result.pairs_per_owned = (double)pairs_total / total;
+        double memory_mb = backend.device_memory_used() / 1048576.0;            // GPU memory in use on this rank (0 on the CPU)
+        MPI_Reduce(&memory_mb, &result.gpu_memory_mb, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
 
         // ---- Time of each section
         for (int k = 0; k < SEC_COUNT; k++) result.section_ms[k] = -1;

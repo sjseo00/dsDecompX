@@ -35,3 +35,26 @@ CPU_AND_GPU inline double blob_position(long long id, int axis, double edge, dou
     double p = id < blob_count ? center + sigma * gaussian(id, axis) : edge * random_start(id, axis);
     return p - edge * floor(p / edge);
 }
+
+// ---- Drift placement: the particles start uniformly distributed and all move toward 0 along drift_axis. shrink goes from 1 at the
+// start to 1 - drift at the end, so the particles finally fill only the first (1 - drift) of the box along that axis.
+CPU_AND_GPU inline double drift_position(long long id, int axis, double edge, double shrink, int drift_axis)
+{
+    double p = edge * random_start(id, axis);
+    return axis == drift_axis ? p * shrink : p;
+}
+
+// ---- Weighted random walk (pattern=2): the particles start uniformly distributed. Every step each particle moves randomly (up to
+// one spacing along each axis), and on average it is pushed toward the corner at 0 with a different weight along each axis
+// (weight[axis] = fraction of the box an average particle leaves by the end). Every particle has its own speed (0.6 to 1.4 of the
+// average), so the cloud piles up unevenly against the walls. progress goes from 0 at the start to 1 at the end.
+CPU_AND_GPU inline double weighted_walk_position(long long id, int axis, double edge, double progress, long long step)
+{
+    const double weight[3] = {0.20, 0.35, 0.50};
+    double speed = 0.6 + 0.8 * random01(7ULL * id + 5);
+    double factor = fmax(1.0 - weight[axis] * speed * progress, 0.02);
+    double p = edge * random_start(id, axis) * factor + random_move(id, step, axis);
+    if (p < 0) p = -p;                                  // reflected at the walls
+    if (p >= edge) p = 2 * edge - p;
+    return fmin(fmax(p, 0.0), edge * (1.0 - 1e-12));
+}

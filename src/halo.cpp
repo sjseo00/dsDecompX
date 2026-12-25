@@ -389,7 +389,7 @@ HaloExchangeHandle Decomposition::begin_halo_exchange(
         try {
             for (auto& buffer : impl_->halo_receive_buffers) buffer.clear();
             if (!impl_->cuda_execution) {
-                impl_->cuda_execution = std::make_unique<cuda::ExecutionState>();
+                impl_->cuda_execution = std::make_unique<cuda::ExecutionState>(impl_->config.advanced.reuse_buffers);
             }
             cuda::ExecutionState& state = *impl_->cuda_execution;
             const auto& neighbors = impl_->topology.neighbors();
@@ -584,8 +584,12 @@ HaloExchangeHandle Decomposition::begin_halo_exchange(
                 if (required > current_capacity ||
                     (current_capacity &&
                      full_bytes != impl_->nvshmem_halo_record_bytes)) {
+                    // A multiple of 512 records: every slot (halo, reverse
+                    // and field records are multiples of 8 bytes) then starts
+                    // on a 4 KiB boundary, which NVSHMEM puts across nodes
+                    // need to run at full speed (nvshmem_backend.cpp).
                     const std::size_t grown = required > current_capacity
-                        ? std::max<std::size_t>(1024, required + required/2)
+                        ? (std::max<std::size_t>(1024, required + required/2) + 511) / 512 * 512
                         : current_capacity;
                     sync_reuse();
                     if (impl_->nvshmem_halo_receive)

@@ -46,6 +46,15 @@ struct SlicePos {
 template <class Slice>
 static SlicePos<Slice> make_pos(Slice slice) { return SlicePos<Slice>{slice}; }
 
+// Positions in three plain arrays (setting layout=1): the neighbor list and the force then read the same values from separate
+// x, y, z arrays, as in the dsDecompX program, instead of from the AoSoA. Used to test whether the storage layout explains the
+// time of these two sections.
+using DoubleView = Kokkos::View<double*, MemSpace>;
+struct ViewPos {
+    DoubleView x, y, z;
+    KOKKOS_INLINE_FUNCTION double operator()(int i, int axis) const { return axis == 0 ? x(i) : (axis == 1 ? y(i) : z(i)); }
+};
+
 static void place_particles(ParticleList& particles, const HostParticles& host)
 {
     Cabana::AoSoA<DataTypes, Kokkos::HostSpace> mirror("mirror", host.id.size());
@@ -151,8 +160,9 @@ static void grow(IntView& view, size_t n, const char* name)
     view = IntView(std::string(name), std::max(n, view.extent(0) + view.extent(0) / 4));
 }
 
-static void build_neighbor_lists(ParticleList& particles, int owned, const double lower[3], const double upper[3], const SimParams& params,
-                                 NeighborData& data)
+template <class PosType>
+static void build_neighbor_lists(ParticleList& particles, PosType pos, int owned, const double lower[3], const double upper[3],
+                                 const SimParams& params, NeighborData& data)
 {
     int all = particles.size();
     CellGrid grid = make_cell_grid(lower, upper, SIM_LIST_CUTOFF);
@@ -164,7 +174,6 @@ static void build_neighbor_lists(ParticleList& particles, int owned, const doubl
     grow(data.flag, 1, "flag");
     Kokkos::deep_copy(Kokkos::subview(data.cells, Kokkos::make_pair((size_t)0, cell_total)), 0);
     Kokkos::deep_copy(data.flag, 0);
-    auto pos = make_pos(Cabana::slice<POSITION>(particles));
     int *count = data.cells.data(), *members = data.members.data(), *neighbors = data.neighbors.data();
     int *num_neighbors = data.num_neighbors.data(), *overflow = data.flag.data();
     double list2 = params.list2;
@@ -182,9 +191,9 @@ static void build_neighbor_lists(ParticleList& particles, int owned, const doubl
     }
 }
 
-static void compute_forces_all(ParticleList& particles, int owned, const SimParams& params, NeighborData& data)
+template <class PosType>
+static void compute_forces_all(ParticleList& particles, PosType pos, int owned, const SimParams& params, NeighborData& data)
 {
-    auto pos = make_pos(Cabana::slice<POSITION>(particles));
     auto force = Cabana::slice<FORCE>(particles);
     auto energy = Cabana::slice<CHARGE>(particles);
     const int *neighbors = data.neighbors.data(), *num_neighbors = data.num_neighbors.data();
@@ -220,7 +229,11 @@ using GatherPosition = Cabana::Gather<HaloType, PositionSlice>;
 
 struct Backend {
     static const char* name() { return "cabana"; }
-    static void add_settings(Settings&) {}
+    static void add_settings(Settings& setting)
+    {
+        setting["layout"] = 0;               // 0: neighbor list and force read the AoSoA; 1: they read a copy of the positions in x, y, z arrays
+        setting["sort"] = 0;                 // 1: after each migration, sort the owned particles by cell (time counted in sort_ms)
+    }
     // Selects the GPU before MPI_Init (the GPU that a GPU-aware MPI sees at init must be the GPU that is used; otherwise the direct
     // GPU-to-GPU transfers are switched off).
     static void before_mpi(int, char**)
@@ -241,6 +254,7 @@ struct Backend {
     std::unique_ptr<GatherAll> gather_all;                    // Gathers that keep their buffers (whole particle, positions only)
     std::unique_ptr<GatherPosition> gather_position;
     NeighborData data;
+    ViewPos plain;                                            // position copy for layout=1
 
     Backend(const SimCase& p, int argc, char** argv) : kokkos(argc, argv), problem(p), particles("particles", 0)
     {
@@ -288,6 +302,27 @@ struct Backend {
         owned = particles.size();
     }
 
+    void sort() { if (problem.setting->at("sort") == 1) sort_by_cell(); }   // timed in its own section (sort_ms)
+
+    // Puts the owned particles in cell order (setting sort=1). Cabana::migrate places the particles in an order set by atomic
+    // counters, so after some migrations particles that are close in space are far apart in memory. Used to test whether this
+    // memory order explains the time of the neighbor list and the force.
+    void sort_by_cell()
+    {
+        if (owned < 2) return;
+        CellGrid cells = make_cell_grid(lower, upper, SIM_LIST_CUTOFF);
+        IntView keys("cell_keys", owned);
+        auto position = Cabana::slice<POSITION>(particles);
+        Kokkos::parallel_for("cell_keys", Kokkos::RangePolicy<ExecSpace>(0, owned), KOKKOS_LAMBDA(const int i) {
+            int cx = sim_cell_coordinate(cells, position(i, 0), 0);
+            int cy = sim_cell_coordinate(cells, position(i, 1), 1);
+            int cz = sim_cell_coordinate(cells, position(i, 2), 2);
+            keys(i) = (cx * cells.n[1] + cy) * cells.n[2] + cz;
+        });
+        auto bins = Cabana::sortByKey(keys);
+        Cabana::permute(bins, particles);
+    }
+
     void halo_build()
     {
         halo = build_halo(particles, owned, grid, problem.rank, rank_neighbors);
@@ -317,8 +352,64 @@ struct Backend {
         return false;
     }
 
-    void build_neighbors() { build_neighbor_lists(particles, owned, frame_lower, frame_upper, problem.params, data); }
-    void compute_forces() { compute_forces_all(particles, owned, problem.params, data); }
+    // Copies the positions of all particles (owned and ghost) into plain arrays. The copy is part of the timed section.
+    void copy_positions()
+    {
+        int all = particles.size();
+        if ((int)plain.x.extent(0) < all) {
+            plain.x = DoubleView("x", all);
+            plain.y = DoubleView("y", all);
+            plain.z = DoubleView("z", all);
+        }
+        auto position = Cabana::slice<POSITION>(particles);
+        ViewPos target = plain;
+        Kokkos::parallel_for("copy_positions", Kokkos::RangePolicy<ExecSpace>(0, all), KOKKOS_LAMBDA(const int i) {
+            target.x(i) = position(i, 0);
+            target.y(i) = position(i, 1);
+            target.z(i) = position(i, 2);
+        });
+    }
+
+    bool plain_layout() const { return problem.setting->at("layout") == 1; }
+
+    void build_neighbors()
+    {
+        if (plain_layout()) {
+            copy_positions();
+            build_neighbor_lists(particles, plain, owned, frame_lower, frame_upper, problem.params, data);
+        } else {
+            build_neighbor_lists(particles, make_pos(Cabana::slice<POSITION>(particles)), owned, frame_lower, frame_upper, problem.params, data);
+        }
+    }
+    void compute_forces()
+    {
+        if (plain_layout()) {
+            copy_positions();
+            compute_forces_all(particles, plain, owned, problem.params, data);
+        } else {
+            compute_forces_all(particles, make_pos(Cabana::slice<POSITION>(particles)), owned, problem.params, data);
+        }
+    }
+
+    unsigned long long neighbor_pairs()
+    {
+        Kokkos::fence();
+        auto counts = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), data.num_neighbors);
+        unsigned long long sum = 0;
+        for (int i = 0; i < owned; i++) sum += counts(i);
+        return sum;
+    }
+
+    double device_memory_used()
+    {
+#if defined(KOKKOS_ENABLE_CUDA)
+        size_t free_bytes = 0, total_bytes = 0;
+        cudaMemGetInfo(&free_bytes, &total_bytes);
+        return (double)(total_bytes - free_bytes);
+#else
+        return 0;
+#endif
+    }
 
     void observe(double& potential, double& kinetic)
     {

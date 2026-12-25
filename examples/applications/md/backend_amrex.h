@@ -141,15 +141,63 @@ static void kick_all(Container& container, const SimParams& params)
 
 struct NeighborData {
     amrex::Gpu::DeviceVector<int> cells, members, neighbors, num_neighbors, flag;
+    amrex::Gpu::DeviceVector<double> x, y, z;       // position copy for layout=1
 };
+
+// Positions in three plain arrays (setting layout=1): the neighbor list and the force then read x, y, z arrays, as in the dsDecompX
+// program, instead of the array of particle structs. Used to test whether the storage layout explains the time of these sections.
+struct PlainPos {
+    const double *x, *y, *z;
+    AMREX_GPU_HOST_DEVICE double operator()(int i, int axis) const { return axis == 0 ? x[i] : (axis == 1 ? y[i] : z[i]); }
+};
+
+// Copies the positions of all particles (owned and ghost) into the plain arrays. The copy is part of the timed section.
+static PlainPos copy_positions(const AmrexPos& pos, int all, NeighborData& data)
+{
+    if ((int)data.x.size() < all) {
+        data.x.resize(all);
+        data.y.resize(all);
+        data.z.resize(all);
+    }
+    double *x = data.x.data(), *y = data.y.data(), *z = data.z.data();
+    amrex::ParallelFor(all, [=] AMREX_GPU_DEVICE(int i) {
+        x[i] = pos(i, 0);
+        y[i] = pos(i, 1);
+        z[i] = pos(i, 2);
+    });
+    return PlainPos{x, y, z};
+}
 
 static void grow(amrex::Gpu::DeviceVector<int>& vector, size_t n)
 {
     if (vector.size() < n) vector.resize(std::max(n, vector.size() + vector.size() / 4));
 }
 
+template <class P>
+static void insert_and_find(P pos, CellGrid grid, int all, int owned, double list2, int* count, int* members, int* neighbors,
+                            int* num_neighbors, int* overflow)
+{
+    amrex::ParallelFor(all, [=] AMREX_GPU_DEVICE(int i) { sim_insert(grid, pos, i, count, members, overflow); });
+    amrex::ParallelFor(owned, [=] AMREX_GPU_DEVICE(int i) {
+        sim_find_neighbors(grid, pos, i, list2, count, members, neighbors, num_neighbors, overflow);
+    });
+}
+
+template <class P>
+static void force_kernel(P pos, int owned, ParticleType* p, const SimParams& params, const int* neighbors, const int* num_neighbors)
+{
+    amrex::ParallelFor(owned, [=] AMREX_GPU_DEVICE(int i) {
+        double f[3], e;
+        sim_force(params, pos, i, neighbors, num_neighbors, f, e);
+        p[i].rdata(FX) = f[0];
+        p[i].rdata(FY) = f[1];
+        p[i].rdata(FZ) = f[2];
+        p[i].rdata(CHARGE) = e;
+    });
+}
+
 static void build_neighbor_lists(Container& container, const double lower[3], const double upper[3], const SimParams& params,
-                                 NeighborData& data)
+                                 NeighborData& data, bool plain)
 {
     CellGrid grid = make_cell_grid(lower, upper, SIM_LIST_CUTOFF);
     size_t cell_total = (size_t)cell_count(grid);
@@ -166,10 +214,8 @@ static void build_neighbor_lists(Container& container, const double lower[3], co
         double list2 = params.list2;
         amrex::ParallelFor((int)cell_total, [=] AMREX_GPU_DEVICE(int c) { count[c] = 0; });
         amrex::ParallelFor(1, [=] AMREX_GPU_DEVICE(int c) { overflow[0] = 0; });
-        amrex::ParallelFor(all, [=] AMREX_GPU_DEVICE(int i) { sim_insert(grid, pos, i, count, members, overflow); });
-        amrex::ParallelFor(owned, [=] AMREX_GPU_DEVICE(int i) {
-            sim_find_neighbors(grid, pos, i, list2, count, members, neighbors, num_neighbors, overflow);
-        });
+        if (plain) insert_and_find(copy_positions(pos, all, data), grid, all, owned, list2, count, members, neighbors, num_neighbors, overflow);
+        else insert_and_find(pos, grid, all, owned, list2, count, members, neighbors, num_neighbors, overflow);
         amrex::Gpu::streamSynchronize();
         int flag = 0;
         amrex::Gpu::copy(amrex::Gpu::deviceToHost, data.flag.begin(), data.flag.begin() + 1, &flag);
@@ -180,20 +226,14 @@ static void build_neighbor_lists(Container& container, const double lower[3], co
     }
 }
 
-static void compute_forces_all(Container& container, const SimParams& params, NeighborData& data)
+static void compute_forces_all(Container& container, const SimParams& params, NeighborData& data, bool plain)
 {
     for (ParticleIterator pti(container, 0); pti.isValid(); ++pti) {
         AmrexPos pos = make_pos(container, pti);
         ParticleType* p = pti.GetArrayOfStructs()().data();
         const int *neighbors = data.neighbors.data(), *num_neighbors = data.num_neighbors.data();
-        amrex::ParallelFor(pos.owned, [=] AMREX_GPU_DEVICE(int i) {
-            double f[3], e;
-            sim_force(params, pos, i, neighbors, num_neighbors, f, e);
-            p[i].rdata(FX) = f[0];
-            p[i].rdata(FY) = f[1];
-            p[i].rdata(FZ) = f[2];
-            p[i].rdata(CHARGE) = e;
-        });
+        if (plain) force_kernel(copy_positions(pos, pos.owned + ghost_count_of(container, pti), data), pos.owned, p, params, neighbors, num_neighbors);
+        else force_kernel(pos, pos.owned, p, params, neighbors, num_neighbors);
     }
     amrex::Gpu::streamSynchronize();
 }
@@ -235,7 +275,12 @@ struct AmrexRuntime {
 
 struct Backend {
     static const char* name() { return "amrex"; }
-    static void add_settings(Settings& setting) { setting["positions_only"] = 0; }   // 1: send only the positions to the ghosts (build and refresh)
+    static void add_settings(Settings& setting)
+    {
+        setting["positions_only"] = 0;       // 1: send only the positions to the ghosts (build and refresh)
+        setting["sort"] = 0;                 // 1: after each migration, sort the particles by cell (SortParticlesByCell, time counted in sort_ms)
+        setting["layout"] = 0;               // 0: neighbor list and force read the particle structs; 1: they read a copy of the positions in x, y, z arrays
+    }
     // Selects the GPU before MPI_Init (the GPU that a GPU-aware MPI sees at init must be the GPU that is used; otherwise the direct
     // GPU-to-GPU transfers are switched off).
     static void before_mpi(int, char**)
@@ -332,15 +377,44 @@ struct Backend {
 
     void kick_drift() { kick_drift_all(*container, problem.params, problem.lattice.edge); }
     void kick() { kick_all(*container, problem.params); }
-    void migrate() { container->Redistribute(); }
+    void migrate()
+    {
+        container->Redistribute();
+    }
+    void sort() { if (problem.setting->at("sort") == 1) container->SortParticlesByCell(); }   // timed in its own section (sort_ms)
     void halo_build() { container->fillNeighbors(); }
     bool halo_refresh()
     {
         container->updateNeighbors();
         return false;
     }
-    void build_neighbors() { build_neighbor_lists(*container, frame_lower, frame_upper, problem.params, data); }
-    void compute_forces() { compute_forces_all(*container, problem.params, data); }
+    void build_neighbors() { build_neighbor_lists(*container, frame_lower, frame_upper, problem.params, data, problem.setting->at("layout") == 1); }
+    void compute_forces() { compute_forces_all(*container, problem.params, data, problem.setting->at("layout") == 1); }
+
+    // The neighbor arrays hold the list of the last box only; the program uses one box per rank.
+    unsigned long long neighbor_pairs()
+    {
+        amrex::Gpu::streamSynchronize();
+        unsigned long long sum = 0;
+        for (ParticleIterator pti(*container, 0); pti.isValid(); ++pti) {
+            int owned = pti.numRealParticles();
+            std::vector<int> counts(owned);
+            if (owned > 0) amrex::Gpu::copy(amrex::Gpu::deviceToHost, data.num_neighbors.begin(), data.num_neighbors.begin() + owned, counts.data());
+            for (int c : counts) sum += c;
+        }
+        return sum;
+    }
+
+    double device_memory_used()
+    {
+#if defined(AMREX_USE_CUDA)
+        size_t free_bytes = 0, total_bytes = 0;
+        cudaMemGetInfo(&free_bytes, &total_bytes);
+        return (double)(total_bytes - free_bytes);
+#else
+        return 0;
+#endif
+    }
 
     void observe(double& potential, double& kinetic)
     {

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <sstream>
 #include <stdexcept>
 
 namespace dsdecompx {
@@ -52,6 +53,28 @@ void Decomposition::Impl::initialize_topology() {
     detail::TopologyAccess::dimensions(topology) = backend->cartesian_dimensions();
     detail::TopologyAccess::coordinates(topology) = backend->cartesian_coordinates();
     refresh_domain_geometry();
+    check_halo_width(topology.axis_cuts(), config.halo.width);
+}
+
+void Decomposition::Impl::check_halo_width(const std::array<std::vector<double>, 3>& cuts,
+                                           double width) const {
+    const Vec3i& dimensions = topology.dimensions();
+    for (int axis = 0; axis < 3; ++axis) {
+        if (dimensions[axis] < 2) continue;   // no ghosts across an undivided axis
+        const auto& axis_cuts = cuts[axis];
+        for (std::size_t i = 0; i + 1 < axis_cuts.size(); ++i) {
+            const double cell = axis_cuts[i + 1] - axis_cuts[i];
+            // A small relative tolerance accepts cells that the load balancer kept exactly one halo width wide.
+            if (width > cell * (1.0 + 1e-12)) {
+                std::ostringstream message;
+                message << "dsDecompX: halo width " << width << " is larger than the subdomain width " << cell
+                        << " along axis " << "xyz"[axis] << " (" << dimensions[axis]
+                        << " ranks on this axis). Ghosts come only from adjacent subdomains, so the halo must not be "
+                           "wider than any subdomain. Use fewer ranks along this axis or a smaller halo width.";
+                throw std::invalid_argument(message.str());
+            }
+        }
+    }
 }
 
 void Decomposition::Impl::refresh_domain_geometry() {

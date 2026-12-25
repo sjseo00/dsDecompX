@@ -22,6 +22,8 @@ public:
     std::size_t size() const noexcept { return logical_bytes_; }
     std::size_t capacity() const noexcept { return capacity_bytes_; }
     std::uint64_t reallocations() const noexcept { return reallocations_; }
+    // false: reserve() allocates new memory on every call (Config::advanced.reuse_buffers).
+    void set_reuse(bool reuse) noexcept { reuse_ = reuse; }
 
 private:
     void release() noexcept;
@@ -29,6 +31,7 @@ private:
     std::size_t logical_bytes_ = 0;
     std::size_t capacity_bytes_ = 0;
     std::uint64_t reallocations_ = 0;
+    bool reuse_ = true;
 };
 
 class PinnedBuffer {

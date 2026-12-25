@@ -242,7 +242,10 @@ using GatherPosition = Cabana::Gather<HaloType, PositionSlice>;
 
 struct Backend {
     static const char* name() { return "cabana"; }
-    static void add_settings(Settings&) {}
+    static void add_settings(Settings& setting)
+    {
+        setting["sort"] = 0;                 // 1: after each migration, sort the owned particles by cell (time counted in sort_ms)
+    }
     // Selects the GPU before MPI_Init (the GPU that a GPU-aware MPI sees at init must be the GPU that is used; otherwise the direct
     // GPU-to-GPU transfers are switched off).
     static void before_mpi(int, char**)
@@ -308,6 +311,26 @@ struct Backend {
         particles.resize(owned);                              // drop the ghosts of the last step
         migrate_particles(particles, owned, grid, problem.rank, rank_neighbors);
         owned = particles.size();
+    }
+
+    void sort() { if (problem.setting->at("sort") == 1) sort_by_cell(); }   // timed in its own section (sort_ms)
+
+    // Puts the owned particles in cell order (setting sort=1). Cabana::migrate places the particles in an order set by atomic
+    // counters, so after some migrations particles that are close in space are far apart in memory.
+    void sort_by_cell()
+    {
+        if (owned < 2) return;
+        CellGrid cells = make_cell_grid(lower, upper, SIM_LIST_CUTOFF);
+        IntView keys("cell_keys", owned);
+        auto position = Cabana::slice<POSITION>(particles);
+        Kokkos::parallel_for("cell_keys", Kokkos::RangePolicy<ExecSpace>(0, owned), KOKKOS_LAMBDA(const int i) {
+            int cx = sim_cell_coordinate(cells, position(i, 0), 0);
+            int cy = sim_cell_coordinate(cells, position(i, 1), 1);
+            int cz = sim_cell_coordinate(cells, position(i, 2), 2);
+            keys(i) = (cx * cells.n[1] + cy) * cells.n[2] + cz;
+        });
+        auto bins = Cabana::sortByKey(keys);
+        Cabana::permute(bins, particles);
     }
 
     void halo_build()

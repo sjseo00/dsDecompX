@@ -147,7 +147,8 @@ endif()
 if(ENABLE_NVSHMEM)
     find_package(NVSHMEM REQUIRED)
     target_sources(dsdecompx PRIVATE
-        src/backends/nvshmem/nvshmem_backend.cpp)
+        src/backends/nvshmem/nvshmem_backend.cpp
+        src/backends/nvshmem/remote_puts.cu)
     target_link_libraries(dsdecompx PUBLIC NVSHMEM::NVSHMEM)
 endif()
 

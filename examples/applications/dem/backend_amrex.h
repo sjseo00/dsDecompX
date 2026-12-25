@@ -259,7 +259,10 @@ struct AmrexRuntime {
 
 struct Backend {
     static const char* name() { return "amrex"; }
-    static void add_settings(Settings&) {}
+    static void add_settings(Settings& setting)
+    {
+        setting["sort"] = 0;                 // 1: after each migration, sort the particles by cell (SortParticlesByCell, time counted in sort_ms)
+    }
     // Selects the GPU before MPI_Init (the GPU that a GPU-aware MPI sees at init must be the GPU that is used; otherwise the direct
     // GPU-to-GPU transfers are switched off).
     static void before_mpi(int, char**)
@@ -352,7 +355,11 @@ struct Backend {
 
     void kick_drift() { kick_drift_all(*container, problem.params, problem.lattice.edge); }
     void kick() { kick_all(*container, problem.params); }
-    void migrate() { container->Redistribute(); }
+    void migrate()
+    {
+        container->Redistribute();
+    }
+    void sort() { if (problem.setting->at("sort") == 1) container->SortParticlesByCell(); }   // timed in its own section (sort_ms)
     void halo_build() { container->fillNeighbors(); }
     bool halo_refresh()
     {

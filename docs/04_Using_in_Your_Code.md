@@ -289,7 +289,7 @@ config.dynamic.minimum_cell_fraction = 0.10; // narrowest cell, as a fraction of
 
 Work per rank is its owned particle count. The rank grid stays the same; only the cut planes
 between subdomains move, inside `migrate()`, before particles are sent. A cell is never made
-narrower than the halo width (unless a uniform cell is already narrower than that).
+narrower than the halo width (a uniform cell narrower than the halo is refused when the `Decomp` is created).
 
 **Explicit.** To balance on your own measure of work (for example, measured force-loop time):
 

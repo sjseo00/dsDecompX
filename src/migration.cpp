@@ -160,7 +160,7 @@ MigrationResult Decomposition::migrate_particles(
             throw std::invalid_argument("dsDecompX: incomplete CUDA migration view");
         }
         if (!impl_->cuda_execution)
-            impl_->cuda_execution=std::make_unique<cuda::ExecutionState>();
+            impl_->cuda_execution=std::make_unique<cuda::ExecutionState>(impl_->config.advanced.reuse_buffers);
         cuda::ExecutionState& state=*impl_->cuda_execution;
         const cudaStream_t cuda_stream=static_cast<cudaStream_t>(stream);
         // Custom fields travel behind the fixed record, so a wire record is
@@ -269,9 +269,11 @@ MigrationResult Decomposition::migrate_particles(
                     impl_->backend->free_symmetric(impl_->nvshmem_migration_receive);
                 if (impl_->nvshmem_migration_signals)
                     impl_->backend->free_symmetric(impl_->nvshmem_migration_signals);
+                // A multiple of 512 records keeps every slot on a 4 KiB
+                // boundary (NVSHMEM puts across nodes, nvshmem_backend.cpp).
                 const std::size_t grown=
                     required>impl_->nvshmem_migration_slot_capacity
-                        ? std::max<std::size_t>(1024,required+required/8)
+                        ? (std::max<std::size_t>(1024,required+required/8)+511)/512*512
                         : impl_->nvshmem_migration_slot_capacity;
                 impl_->nvshmem_migration_receive=
                     impl_->backend->allocate_symmetric_zeroed(

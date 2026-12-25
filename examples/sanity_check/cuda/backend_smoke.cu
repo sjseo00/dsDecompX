@@ -92,12 +92,9 @@ int main(int argc, char** argv) {
             .velocities(values[3], values[4], values[5])
             .forces(values[6], values[7], values[8])
             .properties(values[9], values[10], integers[0], integers[1]);
-        particles.add_field_view({"tag", dsdecompx::FieldType::Float64, 2,
-                                  capacity, tag});
-        particles.add_field_view({"acc", dsdecompx::FieldType::Float64, 1,
-                                  capacity, acc});
-        particles.add_field_view({"peak", dsdecompx::FieldType::Float64, 1,
-                                  capacity, peak});
+        particles.add_field<double>("tag", tag, capacity, 2);
+        particles.add_field<double>("acc", acc, capacity, 1);
+        particles.add_field<double>("peak", peak, capacity, 1);
 
         cudaStream_t stream{}; cuda_check(cudaStreamCreate(&stream));
         const auto halo = decomp.exchange_halo(

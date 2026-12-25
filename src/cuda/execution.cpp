@@ -1,10 +1,20 @@
 #include "execution.hpp"
 
+#include <initializer_list>
+
 namespace dsdecompx::cuda {
 
-ExecutionState::ExecutionState()
+ExecutionState::ExecutionState(bool reuse_buffers)
     : pack_ready(cudaEventDisableTiming),
-      unpack_ready(cudaEventDisableTiming) {}
+      unpack_ready(cudaEventDisableTiming) {
+    for (DeviceBuffer* buffer : {&device_send, &device_receive, &device_counts, &device_offsets,
+                                 &reverse_send, &reverse_receive, &field_send, &field_receive,
+                                 &halo_source_indices, &halo_masks, &halo_block_offsets, &scan_temporary,
+                                 &migration_destinations, &migration_sorted_destinations,
+                                 &migration_indices, &migration_sorted_indices, &migration_temporary,
+                                 &domain_cuts})
+        buffer->set_reuse(reuse_buffers);
+}
 
 std::uint64_t ExecutionState::reallocations() const noexcept {
     return device_send.reallocations()+device_receive.reallocations()+

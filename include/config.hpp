@@ -24,6 +24,10 @@ struct AdvancedBackendConfig {
     // GPU used by this rank in ExecutionMode::Cuda: an ordinal, or one of the
     // constants above. Applied before the NCCL/NVSHMEM backends initialize.
     int cuda_device = kCudaDeviceCurrent;
+    // false: every request for a GPU communication buffer allocates new device
+    // memory instead of reusing the buffer of the last operation. Only for
+    // measuring what the buffer reuse saves; it makes every operation slower.
+    bool reuse_buffers = true;
 };
 
 struct DynamicLoadBalanceConfig {

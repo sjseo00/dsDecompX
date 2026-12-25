@@ -17,7 +17,25 @@ foreach(ranks 1 2 4)
     set_tests_properties(dsdecompx.mpi.${ranks} PROPERTIES PROCESSORS ${ranks})
 endforeach()
 
+# Verification against references that do not use dsDecompX: periodic and reflecting boundaries.
+add_executable(dsdecompx_mpi_verification mpi/verification.cpp)
+target_link_libraries(dsdecompx_mpi_verification PRIVATE dsdecompx::dsdecompx)
+foreach(ranks 1 2 4 8)
+    foreach(periodic 1 0)
+        add_test(NAME dsdecompx.verification.mpi.${ranks}.periodic${periodic}
+            COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${ranks}
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:dsdecompx_mpi_verification> 8000 4 ${periodic}
+                    ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(dsdecompx.verification.mpi.${ranks}.periodic${periodic} PROPERTIES
+            PROCESSORS ${ranks} LABELS "verification")
+    endforeach()
+endforeach()
+
 if(ENABLE_CUDA)
+    add_executable(dsdecompx_cuda_verification cuda/verification.cu)
+    target_link_libraries(dsdecompx_cuda_verification PRIVATE dsdecompx::dsdecompx)
+    set_target_properties(dsdecompx_cuda_verification PROPERTIES
+        CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
     add_executable(dsdecompx_cuda_backend_smoke cuda/backend_smoke.cu)
     target_link_libraries(dsdecompx_cuda_backend_smoke PRIVATE dsdecompx::dsdecompx)
     set_target_properties(dsdecompx_cuda_backend_smoke PROPERTIES
@@ -60,6 +78,15 @@ if(ENABLE_CUDA)
                         ${MPIEXEC_POSTFLAGS})
             set_tests_properties(dsdecompx.cuda.forward-exchange.${backend} PROPERTIES
                 PROCESSORS 2 LABELS "cuda;forward-exchange")
+            foreach(periodic 1 0)
+                add_test(NAME dsdecompx.verification.cuda.${backend}.periodic${periodic}
+                    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+                            ${MPIEXEC_PREFLAGS}
+                            $<TARGET_FILE:dsdecompx_cuda_verification> ${backend} 8000 4 ${periodic}
+                            ${MPIEXEC_POSTFLAGS})
+                set_tests_properties(dsdecompx.verification.cuda.${backend}.periodic${periodic} PROPERTIES
+                    PROCESSORS 2 LABELS "cuda;verification")
+            endforeach()
         endforeach()
     endif()
 endif()

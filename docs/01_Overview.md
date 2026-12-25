@@ -128,8 +128,9 @@ CUDA section of [04_Using_in_Your_Code.md](04_Using_in_Your_Code.md).
 - **Ghosts exist only across divided axes.** On an axis where the process grid has a single
   process, no ghosts are created, so a run with one rank has no ghosts at all. Apply the
   minimum-image convention in your own code along such axes.
-- **Ghosts reach only adjacent subdomains.** Keep the halo width no larger than the narrowest
-  subdomain width along any divided axis; the library does not check this.
+- **Ghosts reach only adjacent subdomains.** The halo width must be no larger than the narrowest
+  subdomain width along any divided axis. The `Decomp` constructor, `set_halo_width()`, a boundary
+  move and `update_domain()` check this and throw `std::invalid_argument` when it does not hold.
 
 ## Limitations
 

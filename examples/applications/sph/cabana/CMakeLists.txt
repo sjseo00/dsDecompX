@@ -9,4 +9,4 @@ find_package(Cabana REQUIRED)
 
 add_executable(sph_cabana ${CMAKE_CURRENT_SOURCE_DIR}/../main.cpp)
 target_compile_definitions(sph_cabana PRIVATE USE_CABANA)
-target_link_libraries(sph_cabana PRIVATE Cabana::cabanacore MPI::MPI_CXX)
+target_link_libraries(sph_cabana PRIVATE Cabana::Core MPI::MPI_CXX)

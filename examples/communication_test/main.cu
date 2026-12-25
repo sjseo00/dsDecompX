@@ -13,6 +13,17 @@
 // and the query functions (topology, backend_kind, mpi_takes_device_pointers, halo_width, can_refresh_halo) are called once.
 // The time is the largest value over the ranks, and all ranks start every operation together after a barrier.
 //
+// The same test also measures the backends and the load balancing (the defaults run the plain communication test above):
+//   backend=1/2/3        CUDA-aware MPI, NCCL, NVSHMEM (the library must be built with that backend)
+//   walk=1               uniform start, then every step each particle moves randomly and is pushed toward the corner at 0 with a
+//                        different weight along each axis and its own speed (same motion as load_balancing pattern=2), so the
+//                        particles pile up unevenly and the ranks get different numbers of particles
+//   work=N               N arithmetic updates per particle and step (compute, part of step_ms), so the imbalance costs time
+//   balance=1/2          move the subdomain boundaries every balance_every steps by the particle count (1) or by the measured
+//                        compute time of each rank (2, RebalanceOptions::local_work); the boundary move replaces migrate in that step
+//   print_every=N        STEP lines (imbalance, fewest/most particles, compute times) and CUTS lines (boundaries) every N steps
+//   snapshot_stride=N    every N-th particle with its owner rank at the first and the last step, written to snapshot_*.txt
+//
 // Run:  srun -n 16 ./communication_test gpu=1 particles_per_rank=1000000
 //       key=value arguments change the defaults of `setting` below.
 #include <dsdecompx.hpp>
@@ -27,6 +38,7 @@
 #include <cstdlib>
 #include <map>
 #include <string>
+#include <vector>
 
 __global__ void place_particles(double* x, double* y, double* z, double* mass, int* id, int count, int first_id,
                                 double lower_x, double lower_y, double lower_z,
@@ -60,9 +72,82 @@ __global__ void fill_forces(double* fx, double* fy, double* fz, int count)
     fz[i] = 1.0;
 }
 
+// walk=1: position of particle id in this step (progress goes from 0 at the first step to 1 at the last). Uniform start; every step a
+// random move of up to one spacing along each axis, and a push toward the corner at 0 with weight[axis] (the fraction of the box an
+// average particle leaves by the end) times the speed of the particle (0.6 to 1.4). Reflected at the walls of the box.
+CPU_AND_GPU inline double walk_position(long long id, int axis, double edge, double progress, long long step)
+{
+    const double weight[3] = {0.20, 0.35, 0.50};
+    double speed = 0.6 + 0.8 * random01(7ULL * id + 5);
+    double factor = fmax(1.0 - weight[axis] * speed * progress, 0.02);
+    double p = edge * random_start(id, axis) * factor + random_move(id, step, axis);
+    if (p < 0) p = -p;
+    if (p >= edge) p = 2 * edge - p;
+    return fmin(fmax(p, 0.0), edge * (1.0 - 1e-12));
+}
+
+__global__ void walk_particles(double* x, double* y, double* z, const int* id, int count, double edge, double progress, long long step)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    x[i] = walk_position(id[i], 0, edge, progress, step);
+    y[i] = walk_position(id[i], 1, edge, progress, step);
+    z[i] = walk_position(id[i], 2, edge, progress, step);
+}
+
+// work > 0: the same arithmetic for every particle (the result is overwritten by fill_forces)
+__global__ void compute_work(double* result, int count, int work)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    double v = i;
+    for (int k = 0; k < work; k++) v = v * 0.999999 + 0.5;
+    result[i] = v;
+}
+
+// Every stride-th owned particle (by id) with its owner rank, gathered on rank 0 and written as "x y z rank" lines.
+void write_snapshot(dsdecompx::ParticleInfo& particles, bool use_gpu, long long stride, int rank, int ranks, int balance, int step)
+{
+    int count = particles.owned_count();
+    std::vector<double> x(count), y(count), z(count);
+    std::vector<int> id(count);
+    cudaMemcpyKind kind = use_gpu ? cudaMemcpyDeviceToHost : cudaMemcpyHostToHost;
+    if (use_gpu) {
+        cudaMemcpy(x.data(), particles.x_data(), count * sizeof(double), kind);
+        cudaMemcpy(y.data(), particles.y_data(), count * sizeof(double), kind);
+        cudaMemcpy(z.data(), particles.z_data(), count * sizeof(double), kind);
+        cudaMemcpy(id.data(), particles.global_id_data(), count * sizeof(int), kind);
+    } else {
+        std::copy(particles.x_data(), particles.x_data() + count, x.begin());
+        std::copy(particles.y_data(), particles.y_data() + count, y.begin());
+        std::copy(particles.z_data(), particles.z_data() + count, z.begin());
+        std::copy(particles.global_id_data(), particles.global_id_data() + count, id.begin());
+    }
+    std::vector<float> mine;
+    for (int i = 0; i < count; i++)
+        if (id[i] % stride == 0) mine.insert(mine.end(), {(float)x[i], (float)y[i], (float)z[i], (float)rank});
+    int size = mine.size();
+    std::vector<int> sizes(ranks), offsets(ranks);
+    MPI_Gather(&size, 1, MPI_INT, sizes.data(), 1, MPI_INT, 0, MPI_COMM_WORLD);
+    int all = 0;
+    for (int r = 0; r < ranks; r++) {
+        offsets[r] = all;
+        all += sizes[r];
+    }
+    std::vector<float> points(rank == 0 ? all : 0);
+    MPI_Gatherv(mine.data(), size, MPI_FLOAT, points.data(), sizes.data(), offsets.data(), MPI_FLOAT, 0, MPI_COMM_WORLD);
+    if (rank != 0) return;
+    char name[128];
+    snprintf(name, sizeof(name), "snapshot_gpu%d_balance%d_ranks%d_step%d.txt", (int)use_gpu, balance, ranks, step);
+    FILE* file = fopen(name, "w");
+    for (int k = 0; k < all; k += 4)
+        fprintf(file, "%.3f %.3f %.3f %d\n", points[k], points[k + 1], points[k + 2], (int)points[k + 3]);
+    fclose(file);
+}
+
 // Timed operations. A value of -1 means that the operation was not timed in this step.
 enum Op {
-    MOVE, MIGRATE, REBUILD, REFRESH, REVERSE,                       // every step (step_ms)
+    MOVE, MIGRATE, REBUILD, REFRESH, REVERSE, COMPUTE,              // every step (step_ms)
     REBALANCE, REBALANCE_FORCE, REFRESH_POS, SPLIT,                 // additionally timed in the rebuild steps
     ANY_RANK, OUT_OF_DOMAIN, OWNER_RANK, UPDATE_DOMAIN, SET_HALO_WIDTH, INVALIDATE,
     NUM_OPS
@@ -99,6 +184,14 @@ int main(int argc, char** argv)
         {"warmup", 100},             // steps that are not timed
         {"steps", 1000},             // timed steps
         {"field_components", 3},     // components (double) of the field sent by forward / reverse_exchange; 0 = not timed (GPU only)
+        {"walk", 0},                 // 1: particles pile up unevenly toward one corner (load imbalance), see walk_position
+        {"work", 0},                 // arithmetic updates per particle and step (compute); on the GPU use 1e5 or more
+        {"balance", 0},              // 0: fixed boundaries, 1: move them by the particle count, 2: by the measured compute time
+        {"balance_every", 10},       // steps between boundary moves (with balance > 0)
+        {"threshold", 1.10},         // move the boundaries when (busiest rank) / (mean) exceeds this value
+        {"relaxation", 0.5},         // fraction of the way to the new boundaries that is moved at once
+        {"print_every", 0},          // STEP and CUTS lines every N steps (0 = none)
+        {"snapshot_stride", 0},      // >0: write every N-th particle at the first and the last step
     };
     for (int i = 1; i < argc; i++) {
         char name[64];
@@ -114,6 +207,12 @@ int main(int argc, char** argv)
     int steps = (int)setting["steps"];
     int rebuild_every = (int)setting["rebuild_every"];
     double move = setting["move"];
+    bool walk = setting["walk"] == 1;
+    int work = (int)setting["work"];
+    int balance = (int)setting["balance"];
+    int balance_every = (int)setting["balance_every"];
+    int print_every = (int)setting["print_every"];
+    bool load_test = walk || work > 0 || balance > 0;   // the other public functions are not timed (they would move the boundaries)
 
     // ---- Number of particles and box. The box edge is chosen so that the mean spacing of the particles is 1.
     long long total = (long long)setting["particles_total"];
@@ -139,6 +238,14 @@ int main(int argc, char** argv)
     } else {
         config.execution = dsdecompx::ExecutionMode::Host;
         config.advanced.selection = dsdecompx::BackendSelection::Mpi;
+    }
+    if (load_test)                                      // fixed and moving boundaries start from the same process grid
+        config.grid_policy = dsdecompx::GridPolicy::Balanced;
+    if (balance > 0) {                                  // the program calls rebalance itself every balance_every steps
+        config.grid_policy = dsdecompx::GridPolicy::Dynamic;
+        config.dynamic.interval = 0;
+        config.dynamic.imbalance_threshold = setting["threshold"];
+        config.dynamic.relaxation = setting["relaxation"];
     }
     {
         dsdecompx::Decomp decomp(MPI_COMM_WORLD, config);
@@ -181,7 +288,19 @@ int main(int argc, char** argv)
         };
         auto move_all = [&](long long step) {
             int count = particles.owned_count();
-            if (use_gpu) {
+            double progress = (double)step / (warmup + steps - 1);
+            if (walk && use_gpu) {
+                if (count > 0)
+                    walk_particles<<<(count + 255) / 256, 256, 0, stream>>>(particles.x_data(), particles.y_data(), particles.z_data(),
+                                                                            particles.global_id_data(), count, edge, progress, step);
+            } else if (walk) {
+                for (int i = 0; i < count; i++) {
+                    long long id = particles.global_id_data()[i];
+                    particles.x_data()[i] = walk_position(id, 0, edge, progress, step);
+                    particles.y_data()[i] = walk_position(id, 1, edge, progress, step);
+                    particles.z_data()[i] = walk_position(id, 2, edge, progress, step);
+                }
+            } else if (use_gpu) {
                 move_particles<<<(count + 255) / 256, 256, 0, stream>>>(particles.x_data(), particles.y_data(), particles.z_data(),
                                                                         particles.global_id_data(), count, move, step);
             } else {
@@ -202,10 +321,10 @@ int main(int argc, char** argv)
         };
         auto fill_all_forces = [&]() {
             int all = particles.size();                           // owned + ghost
-            if (use_gpu) {
+            if (use_gpu && all > 0) {
                 fill_forces<<<(all + 255) / 256, 256, 0, stream>>>(particles.fx_data(), particles.fy_data(), particles.fz_data(), all);
                 cudaStreamSynchronize(stream);
-            } else {
+            } else if (!use_gpu) {
                 for (int i = 0; i < all; i++) particles.fx_data()[i] = particles.fy_data()[i] = particles.fz_data()[i] = 1.0;
             }
         };
@@ -218,9 +337,23 @@ int main(int argc, char** argv)
         bool can_refresh = false;
         const int owner_calls = 1000;
         double owner_sink = 0;
+        double last_compute_ms = 0, sum_imbalance = 0, sum_load_imbalance = 0;
+        auto compute_all = [&]() {
+            int count = particles.owned_count();
+            if (use_gpu && count > 0) {
+                compute_work<<<(count + 255) / 256, 256, 0, stream>>>(particles.fx_data(), count, work);
+            } else if (!use_gpu) {
+                for (int i = 0; i < count; i++) {
+                    double v = i;
+                    for (int k = 0; k < work; k++) v = v * 0.999999 + 0.5;
+                    particles.fx_data()[i] = v;
+                }
+            }
+        };
 
         for (int step = 0; step < warmup + steps; step++) {
-            bool rebuild = (step % rebuild_every == 0);
+            bool balance_step = balance > 0 && step > 0 && step % balance_every == 0;
+            bool rebuild = (step % rebuild_every == 0) || balance_step;
             double local_ms[NUM_OPS];
             for (int k = 0; k < NUM_OPS; k++) local_ms[k] = -1;
             dsdecompx::MigrationResult moved;
@@ -228,18 +361,29 @@ int main(int argc, char** argv)
 
             // Every step: move, migrate (rebuild step), halo, reverse
             local_ms[MOVE] = timed([&] { move_all(step); });
-            if (rebuild) {
+            if (balance_step) {                                  // boundary move + migrate (time in migrate_ms)
+                local_ms[MIGRATE] = timed([&] {
+                    dsdecompx::RebalanceOptions options;
+                    if (balance == 2) options.local_work = last_compute_ms;
+                    moved = decomp.rebalance(particles, options, stream).migration;
+                });
+                local_ms[REBUILD] = timed([&] { halo = exchange(true, false); });
+            } else if (rebuild) {
                 local_ms[MIGRATE] = timed([&] { moved = decomp.migrate(particles, stream); });
                 local_ms[REBUILD] = timed([&] { halo = exchange(true, false); });
             } else {
                 local_ms[REFRESH] = timed([&] { halo = exchange(false, false); });
             }
             can_refresh = decomp.can_refresh_halo(particles);
+            if (work > 0) {
+                local_ms[COMPUTE] = timed([&] { compute_all(); });
+                last_compute_ms = local_ms[COMPUTE];
+            }
             fill_all_forces();
             local_ms[REVERSE] = timed([&] { decomp.reverse_halo(particles, stream); });
 
             // In the rebuild steps, time the other public functions one by one. The halo is rebuilt to restore the state (not timed).
-            if (rebuild) {
+            if (rebuild && !load_test) {
                 local_ms[OWNER_RANK] = timed([&] {
                     for (int i = 0; i < owner_calls; i++) {
                         dsdecompx::Vec3d position{edge * random01(7ULL * i + step), edge * random01(7ULL * i + step + 1),
@@ -280,6 +424,44 @@ int main(int argc, char** argv)
             unsigned long long local_count[2] = {halo.ghost_count, moved.sent_count};
             unsigned long long sum_count[2];
             MPI_Reduce(local_count, sum_count, 2, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+
+            // Load balance: particle counts and compute times of the ranks
+            if (load_test) {
+                bool last = step == warmup + steps - 1;
+                long long owned_now = particles.owned_count(), most = 0, fewest = 0;
+                double compute_now = std::max(local_ms[COMPUTE], 0.0), slowest = 0, fastest = 0, compute_sum = 0;
+                MPI_Reduce(&owned_now, &most, 1, MPI_LONG_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
+                MPI_Reduce(&owned_now, &fewest, 1, MPI_LONG_LONG, MPI_MIN, 0, MPI_COMM_WORLD);
+                MPI_Reduce(&compute_now, &slowest, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+                MPI_Reduce(&compute_now, &fastest, 1, MPI_DOUBLE, MPI_MIN, 0, MPI_COMM_WORLD);
+                MPI_Reduce(&compute_now, &compute_sum, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+                if (setting["snapshot_stride"] > 0 && (step == 0 || last))
+                    write_snapshot(particles, use_gpu, (long long)setting["snapshot_stride"], rank, ranks, balance, step);
+                if (rank == 0) {
+                    double imbalance = (double)most / ((double)total / ranks);
+                    double load_imbalance = slowest / std::max(compute_sum / ranks, 1e-12);
+                    if (step >= warmup) {
+                        sum_imbalance += imbalance;
+                        sum_load_imbalance += load_imbalance;
+                    }
+                    if (print_every > 0 && (step % print_every == 0 || last)) {
+                        double step_now = 0;
+                        for (int k : {MOVE, MIGRATE, REBUILD, REFRESH, REVERSE, COMPUTE})
+                            if (slowest_ms[k] > 0) step_now += slowest_ms[k];
+                        printf("STEP gpu=%d balance=%d ranks=%d step=%d imbalance=%.3f load_imbalance=%.3f count_min_max=%.3f "
+                               "time_min_max=%.3f compute_ms=%.3f step_ms=%.3f\n",
+                               (int)use_gpu, balance, ranks, step, imbalance, load_imbalance, (double)fewest / std::max(most, 1LL),
+                               fastest / std::max(slowest, 1e-12), slowest, step_now);
+                        const auto& cuts = decomp.topology().axis_cuts();
+                        printf("CUTS gpu=%d balance=%d ranks=%d step=%d", (int)use_gpu, balance, ranks, step);
+                        for (int a = 0; a < 3; a++) {
+                            printf(" %c=", "xyz"[a]);
+                            for (std::size_t k = 0; k < cuts[a].size(); k++) printf(k ? ",%.3f" : "%.3f", cuts[a][k]);
+                        }
+                        printf("\n");
+                    }
+                }
+            }
 
             if (rank == 0 && step >= warmup) {
                 for (int k = 0; k < NUM_OPS; k++) {
@@ -338,14 +520,15 @@ int main(int argc, char** argv)
 
         if (rank == 0) {
             auto mean = [&](int k) { return count_op[k] > 0 ? sum[k] / count_op[k] : -1.0; };
-            double step_ms = (sum[MOVE] + sum[MIGRATE] + sum[REBUILD] + sum[REFRESH] + sum[REVERSE]) / steps;
+            double step_ms = (sum[MOVE] + sum[MIGRATE] + sum[REBUILD] + sum[REFRESH] + sum[REVERSE] + sum[COMPUTE]) / steps;
             printf("RESULT gpu=%d backend=%d ranks=%d grid=%dx%dx%d particles=%lld particles_per_rank=%lld halo=%.2f move=%.4f "
                    "rebuild_every=%d warmup=%d steps=%d "
                    "step_ms=%.4f move_ms=%.4f migrate_ms=%.4f halo_rebuild_ms=%.4f halo_refresh_ms=%.4f reverse_ms=%.4f "
                    "rebalance_ms=%.4f rebalance_force_ms=%.4f halo_refresh_pos_ms=%.4f halo_split_ms=%.4f "
                    "any_rank_true_ms=%.5f out_of_domain_ms=%.4f owner_rank_us=%.4f update_domain_ms=%.4f "
                    "set_halo_width_ms=%.5f invalidate_halo_ms=%.5f forward_ms=%.4f reverse_field_ms=%.4f field_components=%d "
-                   "ghost_per_owned=%.4f migrated_fraction=%.6f backend_kind=%d device_pointers=%d can_refresh=%d halo_width=%.2f sink=%.0f\n",
+                   "ghost_per_owned=%.4f migrated_fraction=%.6f backend_kind=%d device_pointers=%d can_refresh=%d halo_width=%.2f sink=%.0f "
+                   "walk=%d work=%d balance=%d balance_every=%d compute_ms=%.4f imbalance=%.3f load_imbalance=%.3f\n",
                    (int)use_gpu, (int)setting["backend"], ranks, grid[0], grid[1], grid[2], total, total / ranks, setting["halo"], move,
                    rebuild_every, warmup, steps,
                    step_ms, mean(MOVE), mean(MIGRATE), mean(REBUILD), mean(REFRESH), mean(REVERSE),
@@ -355,7 +538,8 @@ int main(int argc, char** argv)
                    sum_forward < 0 ? -1.0 : sum_forward / steps, sum_reverse_field < 0 ? -1.0 : sum_reverse_field / steps,
                    use_gpu && components > 0 ? components : 0,
                    (double)ghosts_at_end / total, (double)total_sent / std::max(count_rebuild, 1) / total,
-                   backend, takes_device_pointers, can_refresh ? 1 : 0, halo_width, owner_sink);
+                   backend, takes_device_pointers, can_refresh ? 1 : 0, halo_width, owner_sink,
+                   (int)walk, work, balance, balance_every, mean(COMPUTE), sum_imbalance / steps, sum_load_imbalance / steps);
         }
     }
     MPI_Finalize();

@@ -35,6 +35,10 @@ struct Decomposition::Impl {
     void initialize_topology();
     void refresh_domain_geometry();
     void validate_owned_view(const ConstParticleView& particles) const;
+    // Throws std::invalid_argument when the halo width exceeds the narrowest subdomain along an axis that is divided
+    // among two or more ranks: ghosts are taken only from adjacent subdomains, so a wider halo would miss particles.
+    // Every rank holds the same cuts and width, so all ranks throw together.
+    void check_halo_width(const std::array<std::vector<double>, 3>& cuts, double width) const;
 
     Config config;
     std::unique_ptr<detail::Backend> backend;
